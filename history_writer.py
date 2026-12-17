@@ -3,6 +3,13 @@
 Production drafting is history_draft.py (thin prompt + phase-1 few-shots +
 DraftProseOutput). This module keeps the prose-only diagnostic schema for
 historical ladder/sweep runners.
+
+FENCED (DECISIONS 2026-08-21): numbers from this writer are not production
+drafting quality. Its only sanctioned eval caller is
+`evals/history/run_writer_ladder.py --diagnostic-writer`, which labels every
+artifact as diagnostic. Eval runners that report a drafting number use
+`evals/history/production_draft.py`. `test_eval_runners_production.py` fails if
+any other eval module imports this one.
 """
 
 from __future__ import annotations
@@ -24,6 +31,12 @@ from history_schemas import FactReuseRecord
 from schemas import Disagreement, Ledger
 
 _DIR = Path(__file__).resolve().parent
+# Stamped on every artifact the fenced ladder writes.
+HEADLINE_ELIGIBLE = False
+NOT_PRODUCTION_NOTICE = (
+    "DIAGNOSTIC WRITER (history_writer.py) — not the production path; "
+    "not a production drafting number (DECISIONS 2026-08-21)"
+)
 WRITER_PROMPT_PATH = _DIR / "history_writer_prompt.md"
 TABLE_POSITION_MARKER = (
     "[SCHOOL HISTORY CHART — server-owned; do not generate cells]"

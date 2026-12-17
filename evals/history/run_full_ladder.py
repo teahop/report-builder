@@ -1,7 +1,13 @@
-"""Full diagnostic History ladder: extract → ledger → brief → writer.
+"""Full History ladder: extract → ledger → brief → production draft.
+
+The draft stage runs the production path (`history_draft.py`, the code behind
+`POST /draft/history`: voice gates, `align_prose_to_facts`, entailment unless
+`--skip-entailment`), not the diagnostic `history_writer.py` (DECISIONS
+2026-08-21). Ladder runs before that change drafted through the diagnostic writer
+and stay as that writer's record.
 
 Does not overwrite evals/cache/fixture_001_ledger.json or evals/history/briefs/.
-Does not auto-accept the ledger. Chart composer and trace alignment stay later.
+Does not auto-accept the ledger. Chart composer stays later.
 """
 
 from __future__ import annotations
@@ -37,25 +43,25 @@ from history_compiler import (
     compile_history_plan,
     render_evidence_brief_markdown,
 )
-from history_langfuse import flush_langfuse
-from history_structure import structure_spec_hash
-from history_writer import (
-    DIAGNOSTIC_BANNER,
-    TABLE_POSITION_MARKER,
+from evals.history.production_draft import (
+    PACKAGE as DRAFT_PACKAGE,
     TRACE_ALIGNMENT_STATUS,
-    WriterSectionOutput,
-    attach_plan_identity,
-    plan_writer_calls,
-    render_diagnostic_section,
-    writer_prompt_hash,
+    WRITER_MODULE,
+    build_request,
+    draft_production,
+    resolve_provider,
+    response_record,
 )
+from history_draft import history_policy_hash
+from history_langfuse import flush_langfuse
+from history_schemas import HistoryDraftRequest, HistoryDraftResponse
+from history_structure import structure_spec_hash
 from langfuse import observe
 from provider import (
     BASTION_MODEL,
     DRAFT_TEMPERATURE,
     EXTRACT_TEMPERATURE,
     ModelProvider,
-    compute_cost_usd,
 )
 from fixtures.case_manifest import FIXTURE_001_MANIFEST_PATH, load_case_manifest
 from trace_labels import ENV_EVAL, label_run
@@ -64,6 +70,12 @@ _CACHE = _WEEK1 / "evals" / "cache" / "fixture_001_ledger.json"
 _OUT_ROOT = _WEEK1 / "evals" / "history" / "diagnostic_ladder"
 _FIXTURE_ID = "fixture_001"
 _STRUCTURE_SPEC_ID = "provisional_tj_v1"
+# The parent half of the old history_writer banner still holds; the
+# "prose→trace alignment not run" half does not — production aligns every section.
+DIAGNOSTIC_BANNER = (
+    "INTERIM PARENT — extraction accepted-for-now (2026-08-19), not final"
+)
+TABLE_POSITION_MARKER = "[SCHOOL HISTORY CHART — production table blocks, see sections/]"
 
 
 class RecordingProvider:
@@ -76,6 +88,7 @@ class RecordingProvider:
     def complete_structured(self, *args: Any, **kwargs: Any) -> Any:
         result = self._inner.complete_structured(*args, **kwargs)
         user = kwargs.get("user") or ""
+        messages = kwargs.get("messages")
         source_id = None
         try:
             source_id = json.loads(user)["source"]["id"]
@@ -91,6 +104,11 @@ class RecordingProvider:
                 "schema": getattr(kwargs.get("schema"), "__name__", None),
                 "temperature": kwargs.get("temperature"),
                 "user_sha256": sha256_text(user) if isinstance(user, str) else None,
+                "messages_sha256": (
+                    sha256_text(json.dumps(messages, ensure_ascii=False))
+                    if messages
+                    else None
+                ),
                 "raw_text": getattr(result, "raw_text", None),
                 "parsed": parsed,
                 "tokens": {
@@ -134,19 +152,18 @@ def _extract_source(provider: RecordingProvider, **kwargs: Any) -> Any:
         return build_ledger(provider, **kwargs)  # type: ignore[arg-type]
 
 
-@observe(name="eval.history.full_ladder.write_section")
-def _write_section(provider: ModelProvider, *, model: str, messages: list[dict]) -> object:
+@observe(name="eval.history.full_ladder.draft_history")
+def _draft_history(provider: RecordingProvider, body: HistoryDraftRequest) -> HistoryDraftResponse:
     with label_run(
         session_id=_RUN_SESSION_ID,
-        tags=["eval", "history", "full_ladder", "writer", _FIXTURE_ID],
+        tags=["eval", "history", "full_ladder", "production_draft", _FIXTURE_ID],
         environment=ENV_EVAL,
-        metadata=_stage_labels("write_section"),
+        metadata=_stage_labels("draft_history"),
     ):
-        return provider.complete_structured(
-            model=model,
-            messages=messages,
-            schema=WriterSectionOutput,
-            temperature=DRAFT_TEMPERATURE,
+        return draft_production(
+            provider,
+            body,
+            failure_prefix="Full ladder production draft failed validation after retry",
         )
 
 
@@ -182,7 +199,12 @@ def main(argv: list[str] | None = None) -> int:
         "--provider",
         choices=("openai", "bastion"),
         default="bastion",
-        help="Extract and write on the same backend. Default: bastion.",
+        help="Extract and draft on the same backend. Default: bastion.",
+    )
+    parser.add_argument(
+        "--skip-entailment",
+        action="store_true",
+        help="Skip per-statement entailment in the draft stage (production runs it).",
     )
     args = parser.parse_args(argv)
 
@@ -199,24 +221,23 @@ def main(argv: list[str] | None = None) -> int:
     # session are both keyed on.
     receipt_run_id = new_run_id(f"{args.provider}-full-ladder")
 
-    if args.provider == "bastion":
-        inner = ModelProvider(backend="bastion")
-        model = BASTION_MODEL
-        cost_usd: float | None = None
-    else:
-        inner = ModelProvider()
-        model = "gpt-4o-mini"
-        cost_usd = 0.0
+    # Extract keeps its existing label; the draft stage reports what
+    # POST /draft/history reports for this backend.
+    inner, draft_model = resolve_provider(args.provider)
+    model = BASTION_MODEL if args.provider == "bastion" else "gpt-4o-mini"
     provider = RecordingProvider(inner)
 
     global _RUN_SESSION_ID, _RUN_LABELS
     _RUN_SESSION_ID = receipt_run_id
     _RUN_LABELS = {
-        "package": "positive_history_full_ladder",
+        "package": "history_full_ladder_production",
         "fixture_id": _FIXTURE_ID,
         "receipt_run_id": receipt_run_id,
         "provider": args.provider,
         "model": model,
+        "draft_model": draft_model,
+        "writer_module": WRITER_MODULE,
+        "skip_entailment": args.skip_entailment,
         "run_dir": run_dir.name,
         "extract_prompt_sha256": sha256_text(EXTRACT_SYSTEM_PROMPT),
         "structure_spec_id": _STRUCTURE_SPEC_ID,
@@ -236,7 +257,11 @@ def main(argv: list[str] | None = None) -> int:
     subjects_for_review: list[str] = []
     start = time.perf_counter()
 
-    print(f"FULL LADDER extract→ledger→brief→writer  provider={args.provider} model={model}")
+    print(
+        f"FULL LADDER extract→ledger→brief→production draft ({WRITER_MODULE})  "
+        f"provider={args.provider} model={model} draft_model={draft_model} "
+        f"entailment={'skipped' if args.skip_entailment else 'run'}"
+    )
     print(f"run_dir={run_dir}")
     print("Does not overwrite evals/cache/fixture_001_ledger.json")
     print()
@@ -419,100 +444,93 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     conflicts, variance, *_ = detect_disagreements_from_ledger(ledger)
-    plan, requests = plan_writer_calls(
-        ledger, conflicts=conflicts, variance=variance
+    body = build_request(
+        ledger,
+        conflicts=conflicts,
+        variance=variance,
+        model=draft_model,
+        structure_spec_id=_STRUCTURE_SPEC_ID,
+        skip_entailment=args.skip_entailment,
+        case_id=receipt_run_id,
     )
-    writer_provider = inner
-    call_count = 0
-    tokens_used = 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    assembled: list[str] = [DIAGNOSTIC_BANNER, ""]
-    section_results: list[dict] = []
+    draft_calls_before = len(provider.calls)
     write_start = time.perf_counter()
-
+    print(f"  DRAFT production path ({WRITER_MODULE}) …", flush=True)
     try:
-        for req in requests:
-            print(f"  WRITE {req['section_key']} …", flush=True)
-            result = _write_section(
-                writer_provider, model=model, messages=req["messages"]
+        response = _draft_history(provider, body)
+    except Exception as exc:  # noqa: BLE001 — record then abort, like extract
+        draft_calls = provider.calls[draft_calls_before:]
+        (run_dir / "draft_failure.json").write_text(
+            json.dumps(
+                {"error": f"{type(exc).__name__}: {exc}", "calls": draft_calls},
+                ensure_ascii=False,
+                indent=2,
             )
-            call_count += 1
-            tokens_used += result.total_tokens
-            prompt_tokens += result.prompt_tokens
-            completion_tokens += result.completion_tokens
-            if cost_usd is not None:
-                cost_usd += compute_cost_usd(
-                    model, result.prompt_tokens, result.completion_tokens
-                )
-            output = result.data
-            assert isinstance(output, WriterSectionOutput)
-            section = next(
-                s for s in plan.sections if s.section_key == req["section_key"]
-            )
-            attached = attach_plan_identity(
-                output, section, req["offered_evidence_ids"]
-            )
-            readable = render_diagnostic_section(req["display_label"], attached)
-            assembled.append(readable)
-            assembled.append("")
-            record = {
-                "section_key": req["section_key"],
-                "display_label": req["display_label"],
-                "example_id": req["example_id"],
-                "example_text_sha256": req["example_text_sha256"],
-                "evidence_brief_sha256": req["evidence_brief_sha256"],
-                "writer_prompt_hash": req["writer_prompt_hash"],
-                "provider": args.provider,
-                "model": model,
-                "messages_sha256": req["messages_sha256"],
-                "trace_alignment_status": TRACE_ALIGNMENT_STATUS,
-                "tokens": {
-                    "total": result.total_tokens,
-                    "prompt": result.prompt_tokens,
-                    "completion": result.completion_tokens,
-                },
-                "raw_output": output.model_dump(),
-                "attached_blocks": attached,
-                "offered_evidence_ids": req["offered_evidence_ids"],
-            }
-            section_results.append(record)
-            (sections_dir / f"{req['section_key']}.json").write_text(
-                json.dumps(
-                    {
-                        **record,
-                        "messages": req["messages"],
-                        "case_payload": req["case_payload"],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            (sections_dir / f"{req['section_key']}.md").write_text(
-                _banner_page(readable), encoding="utf-8"
-            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(f"    DRAFT FAILED {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
     finally:
         flush_langfuse()
 
     write_ms = int((time.perf_counter() - write_start) * 1000)
-    assembled_text = "\n".join(assembled).rstrip() + "\n"
+    draft_calls = provider.calls[draft_calls_before:]
+    call_count = sum(1 for c in draft_calls if c.get("schema") == "ModelDraftOutput")
+    entailment_call_count = sum(
+        1 for c in draft_calls if c.get("schema") == "EntailmentJudgment"
+    )
+    record = {
+        "fixture_id": _FIXTURE_ID,
+        "provider": args.provider,
+        "temperature": DRAFT_TEMPERATURE,
+        "receipt_run_id": receipt_run_id,
+        "status": "ok",
+        **response_record(response, skip_entailment=args.skip_entailment),
+    }
+    (run_dir / "draft_record.json").write_text(
+        json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (run_dir / "draft_calls.json").write_text(
+        json.dumps(draft_calls, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    section_results: list[dict] = []
+    for section in record["sections"]:
+        if not section["section_populated"]:
+            continue
+        section_results.append(section)
+        (sections_dir / f"{section['section_key']}.json").write_text(
+            json.dumps(section, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (sections_dir / f"{section['section_key']}.md").write_text(
+            _banner_page(f"## {section['display_label']}\n\n{section['prose']}"),
+            encoding="utf-8",
+        )
+    tokens_used = response.tokens_used
+    cost_usd = response.cost_usd
+    assembled_text = _banner_page(response.rendered_prose)
     (run_dir / "assembled.md").write_text(assembled_text, encoding="utf-8")
+    prompt_tokens = sum(c["tokens"]["prompt"] for c in draft_calls)
+    completion_tokens = sum(c["tokens"]["completion"] for c in draft_calls)
 
     draft_receipt = build_receipt(
         store=store,
         run_id=receipt_run_id,
         stage="draft",
-        machine_payload={
-            "assembled": assembled_text,
-            "section_keys": [r["section_key"] for r in section_results],
-        },
+        machine_payload=record,
         config=StageConfig(
-            model=model,
+            model=draft_model,
             temperature=DRAFT_TEMPERATURE,
-            prompt_sha256=writer_prompt_hash("Current Status & History"),
-            structure_spec_id="provisional_tj_v1",
+            prompt_sha256=response.prompt_hash,
+            structure_spec_id=_STRUCTURE_SPEC_ID,
+            extra={
+                "provider": args.provider,
+                "writer_module": WRITER_MODULE,
+                "policy_hash": history_policy_hash(),
+                "voice_store_sha": response.voice_store_sha,
+                "skip_entailment": args.skip_entailment,
+            },
         ),
         parents=[
             ArtifactRef(
@@ -522,7 +540,12 @@ def main(argv: list[str] | None = None) -> int:
                 required_accepted=False,
             )
         ],
-        counts={"writer_calls": call_count},
+        counts={
+            "draft_calls": call_count,
+            "entailment_calls": entailment_call_count,
+            "voice_gate_failures": len(record["voice_gate_failures"]),
+            "entailment_failures": len(record["entailment"]["failures"]),
+        },
         tokens={
             "total": tokens_used,
             "prompt": prompt_tokens,
@@ -530,42 +553,61 @@ def main(argv: list[str] | None = None) -> int:
         },
         latency_ms=write_ms,
         lineage="evaluable",
-        notes="Positive History writer. Trace alignment not run. Parent interim-accepted.",
+        notes=(
+            f"Production History draft ({WRITER_MODULE}, POST /draft/history path). "
+            "Parent interim-accepted."
+        ),
     )
 
     cached_sha = _sha_file(_CACHE)
     ledger_sha = _sha_file(ledger_path)
+    gate = record["voice_gate_summary"]
+    entail = record["entailment"]
     manifest = {
         "banner": DIAGNOSTIC_BANNER,
         "fixture_id": "fixture_001",
-        "package": "positive_history_full_ladder",
-        "upstream_parent": "this run's Bastion extract/ledger (interim acceptance)",
+        "package": "history_full_ladder_production",
+        "draft_package": DRAFT_PACKAGE,
+        "writer_module": WRITER_MODULE,
+        "upstream_parent": f"this run's {args.provider} extract/ledger (interim acceptance)",
         "provider": args.provider,
         "model": model,
+        "draft_model": draft_model,
         "extract_temperature": EXTRACT_TEMPERATURE,
         "draft_temperature": DRAFT_TEMPERATURE,
         "extract_call_count": extract_call_count,
-        "writer_call_count": call_count,
+        "draft_call_count": call_count,
+        "entailment_call_count": entailment_call_count,
         "extract_tokens": {
             "total": extract_tokens,
             "prompt": extract_prompt,
             "completion": extract_completion,
         },
-        "writer_tokens": {
+        "draft_tokens": {
             "total": tokens_used,
             "prompt": prompt_tokens,
             "completion": completion_tokens,
+            "by_stage": record["tokens_by_stage"],
         },
-        "cost_usd": None if cost_usd is None else round(cost_usd, 6),
+        # Draft-stage cost as POST /draft/history reports it; extract not priced.
+        "draft_cost_usd": cost_usd,
         "extract_latency_ms": extract_ms,
-        "writer_latency_ms": write_ms,
+        "draft_latency_ms": write_ms,
         "facts": len(ledger.facts),
         "predicates_for_review": predicates_for_review,
         "subjects_for_review": subjects_for_review,
-        "writer_prompt_hash": writer_prompt_hash("Current Status & History"),
+        "policy_hash": record["policy_hash"],
+        "prompt_hash": record["prompt_hash"],
+        "voice_store_sha": record["voice_store_sha"],
+        "voice_gate_summary": gate,
+        "entailment": {
+            "status": entail["status"],
+            "statements": entail["statements"],
+            "failures": len(entail["failures"]),
+        },
         "extract_prompt_sha256": sha256_text(EXTRACT_SYSTEM_PROMPT),
-        "structure_spec_id": "provisional_tj_v1",
-        "structure_spec_hash": structure_spec_hash("provisional_tj_v1"),
+        "structure_spec_id": _STRUCTURE_SPEC_ID,
+        "structure_spec_hash": structure_spec_hash(_STRUCTURE_SPEC_ID),
         "did_not_overwrite_cache": True,
         "cached_openai_ledger_sha256": cached_sha,
         "this_run_ledger_path": str(ledger_path.relative_to(_WEEK1)),
@@ -578,35 +620,33 @@ def main(argv: list[str] | None = None) -> int:
             "brief": brief_receipt.artifact_id,
             "draft": draft_receipt.artifact_id,
         },
-        "example_hashes": [
-            {
-                "section_key": r["section_key"],
-                "example_id": r["example_id"],
-                "example_text_sha256": r["example_text_sha256"],
-                "evidence_brief_sha256": r["evidence_brief_sha256"],
-            }
-            for r in section_results
-        ],
         "trace_alignment_status": TRACE_ALIGNMENT_STATUS,
-        "skip_entailment": True,
+        "skip_entailment": args.skip_entailment,
         "chart_composer": "not_exercised",
         "table_position_marker": TABLE_POSITION_MARKER,
         "section_keys": [r["section_key"] for r in section_results],
+        "langfuse_trace_id": record["trace_id"],
+        "langfuse_url": record["langfuse_url"],
         "tokens_by_source": tokens_by_source,
     }
     (run_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
 
+    entail_cell = (
+        "skipped (`--skip-entailment`)"
+        if entail["status"] == "skipped"
+        else f"{len(entail['failures'])} failures / {entail['statements']} statements"
+    )
     ladder = f"""{DIAGNOSTIC_BANNER}
 
-# Diagnostic ladder report — extract → ledger → brief → writer
+# Ladder report — extract → ledger → brief → production draft
 
 **Run:** `{run_dir.name}`
-**Package:** positive History writer on a same-provider extract
-**Provider:** {args.provider} · **Model:** {model}
+**Package:** production History draft (`{WRITER_MODULE}`, the `POST /draft/history` path) on a same-provider extract
+**Provider:** {args.provider} · **Extract model:** {model} · **Draft model:** {draft_model}
 **Extract calls:** {extract_call_count} (temp {EXTRACT_TEMPERATURE})
-**Writer calls:** {call_count} (temp {DRAFT_TEMPERATURE})
+**Draft calls:** {call_count} (temp {DRAFT_TEMPERATURE}) · **Entailment calls:** {entailment_call_count}
 **Facts in this ledger:** {len(ledger.facts)}
 **Did not overwrite** `evals/cache/fixture_001_ledger.json` (sha `{cached_sha}`)
 **This-run ledger sha:** `{ledger_sha}`
@@ -615,13 +655,15 @@ def main(argv: list[str] | None = None) -> int:
 
 | Stage | What this run can establish | Current status |
 |---|---|---|
-| source → raw extraction | complete-case Bastion extract; raw text retained per chunk | {extract_call_count} calls; interim-accepted |
+| source → raw extraction | complete-case extract; raw text retained per chunk | {extract_call_count} calls; interim-accepted |
 | raw extraction → deterministic disposition | production extract gates applied | inspect extract/ and ledger.json |
 | disposition → ledger | exact parent identifiable | interim-accepted; sha `{ledger_sha}` |
 | ledger → brief | compiled from this ledger, not the OpenAI cache | hashed in manifest |
-| brief → prose | short prompt + Phase 1 examples | {call_count} writer calls; see assembled.md |
-| prose → trace alignment | not exercised | `{TRACE_ALIGNMENT_STATUS}` |
-| chart composition | not exercised | table position marked |
+| brief → prose | production policy + Phase 1 examples, one call per populated section | {call_count} draft calls; see assembled.md, draft_record.json |
+| prose → trace alignment | `align_prose_to_facts` on every section | statements + fact_ids in sections/*.json |
+| voice gates | deterministic voice gates from the voice store | {gate['fail']} fail / {gate['pass']} pass / {gate['not_applicable']} n.a. |
+| statement → source entailment | per-statement entailment | {entail_cell} |
+| chart composition | not exercised | table blocks as drafted |
 
 HARD STOP. No retune. No sweep. Parent is interim-accepted, not final.
 """
@@ -631,25 +673,22 @@ HARD STOP. No retune. No sweep. Parent is interim-accepted, not final.
     print(assembled_text)
     print(f"run_dir={run_dir}")
     print(
-        f"extract_calls={extract_call_count} writer_calls={call_count} "
-        f"facts={len(ledger.facts)} provider={args.provider} model={model}"
+        f"extract_calls={extract_call_count} draft_calls={call_count} "
+        f"entailment_calls={entailment_call_count} facts={len(ledger.facts)} "
+        f"provider={args.provider} model={model} draft_model={draft_model}"
     )
+    print(
+        f"voice_gate fail={gate['fail']} pass={gate['pass']} "
+        f"n.a.={gate['not_applicable']}  entailment={entail_cell}"
+    )
+    for check in record["voice_gate_failures"]:
+        print(f"  VOICE FAIL {check.get('section_key')}/{check.get('id')}: {check.get('summary')}")
     print()
-    print("TRACE checks vs 20-run baseline (opener 0/20 pass; n=20)")
-    score_record = {
-        "rendered_prose": assembled_text,
-        "sections": [
-            {
-                "display_label": row["display_label"],
-                "prose": "\n\n".join(
-                    f"**{b['display_label']}:** {b.get('prose') or ''}"
-                    for b in row.get("attached_blocks") or []
-                ),
-            }
-            for row in section_results
-        ],
-    }
-    for check in score_history_record(score_record):
+    print(
+        "TRACE checks — production path (the 2026-08-14 0/20 opener and 1/20 "
+        "summarative figures are the diagnostic writer's baseline, not this path's)"
+    )
+    for check in score_history_record(record):
         mark = "pass" if check.passed else "fail"
         print(f"  {check.name}: {mark} — {check.detail}")
     print("HARD STOP — full ladder; no retune / no sweep / parent interim-accepted.")
