@@ -22,7 +22,9 @@ from voice_store import (
     STORE_PATH,
     all_gate_strings,
     collect_prompt_texts,
+    DecisionsLedgerMissing,
     compiled_store_payload,
+    decisions_available,
     decisions_ledger_status,
     evaluate_voice_gates,
     load_voice_store,
@@ -46,6 +48,20 @@ def _skip_loudly(reason: str) -> None:
 
         pytest.skip(reason)
     raise LoudSkip(reason)
+
+
+def _require_decisions() -> None:
+    """Compiling the store needs the ruling ledger; a deployed copy has none.
+
+    Absence is local-by-design (the compiled store is what ships), so these
+    tests skip loudly instead of failing — the recall and gate tests below that
+    read voice_store.json still run.
+    """
+
+    if not decisions_available():
+        _skip_loudly(
+            "DECISIONS.md not present (deployed copy); store compile is not checkable here"
+        )
 
 
 def _output(prose: str, *, label: str = "Family History") -> DraftProseOutput:
@@ -73,6 +89,7 @@ def _output(prose: str, *, label: str = "Family History") -> DraftProseOutput:
 
 
 def test_store_is_compiled_from_decisions_not_hand_edited() -> None:
+    _require_decisions()
     compiled = compiled_store_payload()
     on_disk = json.loads(STORE_PATH.read_text(encoding="utf-8"))
     assert on_disk == compiled
@@ -193,6 +210,7 @@ def test_decisions_ledger_status_missing_is_local_by_design() -> None:
 def test_cross_session_recall_write_about_child() -> None:
     """Write the record, new process, A6 fires without the rule pasted in."""
 
+    _require_decisions()
     write_voice_store()
     sha = voice_store_sha()
     draft = RECALL_DIR / "a6_iep_documents.json"
@@ -213,6 +231,7 @@ def test_cross_session_recall_write_about_child() -> None:
 
 
 def test_cross_session_recall_a7_a8() -> None:
+    _require_decisions()
     write_voice_store()
     sha = voice_store_sha()
     slices = (
@@ -239,6 +258,7 @@ def test_cross_session_recall_a7_a8() -> None:
 def test_prove_voice_recall_artifact() -> None:
     """The Session 5 proof script: write process, then recall process."""
 
+    _require_decisions()
     prove = subprocess.run(
         [sys.executable, str(_DIR / "prove_voice_recall.py")],
         cwd=str(_DIR),
@@ -352,6 +372,27 @@ def test_a5_school_intervention_in_rater_section() -> None:
         output, ledger=ledger, section_key="educational_history"
     ).check_for("voice.intervention_routing")
     assert ok is not None and ok.result == "pass"
+
+
+def test_production_gates_run_without_decisions(monkeypatch) -> None:
+    """The drafting path reads voice_store.json only — no ruling ledger needed."""
+
+    import voice_store
+
+    missing = Path("/no/such/workspace/docs/project-management/DECISIONS.md")
+    monkeypatch.setattr(voice_store, "DECISIONS_PATH", missing)
+    assert not decisions_available()
+    report = evaluate_voice_gates(_output("The IEP documents indicate reading support."))
+    assert report.store_sha == voice_store_sha()
+    assert report.check_for("voice.write_about_child") is not None
+    status = decisions_ledger_status()
+    assert status["status"] == "local_by_design"
+    try:
+        compiled_store_payload()
+    except DecisionsLedgerMissing as exc:
+        assert "shipped voice_store.json" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("compile without DECISIONS.md must raise DecisionsLedgerMissing")
 
 
 if __name__ == "__main__":
