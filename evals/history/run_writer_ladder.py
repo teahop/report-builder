@@ -1,5 +1,10 @@
 """One diagnostic History writer-stage smoke — cached ledger, no extraction/alignment.
 
+FENCED: drafts through the diagnostic `history_writer.py`, not production. It runs
+only with `--diagnostic-writer`, and every artifact it writes is stamped
+`headline_eligible: false`. For a production drafting number use `run_smoke.py`,
+`run_full_ladder.py`, or `run_writer_sweep.py`.
+
 Writes evals/history/diagnostic_ladder/run-<stamp>/. Do not sweep.
 """
 
@@ -25,6 +30,8 @@ from conflicts import detect_disagreements_from_ledger
 from history_langfuse import flush_langfuse
 from history_structure import structure_spec_hash
 from history_writer import (
+    HEADLINE_ELIGIBLE,
+    NOT_PRODUCTION_NOTICE,
     DIAGNOSTIC_BANNER,
     TABLE_POSITION_MARKER,
     TRACE_ALIGNMENT_STATUS,
@@ -91,7 +98,27 @@ def main(argv: list[str] | None = None) -> int:
         default="openai",
         help="Writer backend. Uses the 8/14 package: structure, compiler, short prompt, Phase 1 examples, concise brief.",
     )
+    parser.add_argument(
+        "--diagnostic-writer",
+        action="store_true",
+        help=(
+            "Required. Acknowledges this drafts through the diagnostic "
+            "history_writer.py, not production, and cannot produce a headline number."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if not args.diagnostic_writer:
+        print(
+            "Refusing: run_writer_ladder drafts through the diagnostic "
+            "history_writer.py, not the production path (DECISIONS 2026-08-21).\n"
+            "For a production number use run_smoke.py, run_full_ladder.py, or "
+            "run_writer_sweep.py. To reproduce the diagnostic-writer baseline, "
+            "pass --diagnostic-writer.",
+            file=sys.stderr,
+        )
+        return 2
+    print(NOT_PRODUCTION_NOTICE)
 
     if not _CACHE.is_file():
         print(f"Missing cached ledger: {_CACHE}", file=sys.stderr)
@@ -223,6 +250,9 @@ def main(argv: list[str] | None = None) -> int:
         "fixture_id": "fixture_001",
         "upstream_parent": "interim-accepted cached ledger/brief",
         "package": "positive_history_writer",
+        "writer_module": "history_writer.py",
+        "headline_eligible": HEADLINE_ELIGIBLE,
+        "notice": NOT_PRODUCTION_NOTICE,
         "provider": args.provider,
         "model": model,
         "temperature": DRAFT_TEMPERATURE,
@@ -258,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     ladder = f"""{DIAGNOSTIC_BANNER}
+
+**{NOT_PRODUCTION_NOTICE}** · headline_eligible: `false`
 
 # Diagnostic ladder report — writer stage
 
@@ -303,7 +335,8 @@ HARD STOP. No retune. No sweep. No extraction call.
         f"provider={args.provider} model={model}"
     )
     print()
-    print("TRACE checks vs 20-run baseline (opener 0/20 pass; n=20)")
+    print(NOT_PRODUCTION_NOTICE)
+    print("TRACE checks vs 20-run diagnostic-writer baseline (opener 0/20 pass; n=20)")
     score_record = {
         "rendered_prose": assembled_text,
         "sections": [

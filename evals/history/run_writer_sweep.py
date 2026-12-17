@@ -1,14 +1,22 @@
-"""20-run History writer sweep on a frozen ledger. Writes JSONL + coding xlsx.
+"""20-run History drafting sweep on a frozen ledger. Writes JSONL + coding xlsx.
+
+Drafts through the production path (`history_draft.py`, the code behind
+`POST /draft/history`: voice gates, `align_prose_to_facts`, entailment unless
+`--skip-entailment`) — not the diagnostic `history_writer.py` (DECISIONS
+2026-08-21). The 2026-08-14 sweep (`sweep-20260814-181838-3a53a2`) stays as the
+diagnostic-writer baseline.
 
 Does not re-extract. Does not retune. Parent acceptance is interim (2026-08-19).
-Workbook matches evals/templates/Open-coding workbook — TEMPLATE.xlsx.
+Workbook columns A–K (Drafts) and A–J (Blocks) match
+evals/templates/Open-coding workbook — TEMPLATE.xlsx so `evals/backfill_scores.py`
+still reads them; production evidence is appended in later columns.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
-import re
 import shutil
 import sys
 import time
@@ -26,22 +34,25 @@ from dotenv import load_dotenv
 load_dotenv(_WEEK1 / ".env")
 
 from conflicts import detect_disagreements_from_ledger
-from history_langfuse import flush_langfuse
-from history_structure import structure_spec_hash
-from history_writer import (
-    DIAGNOSTIC_BANNER,
-    TRACE_ALIGNMENT_STATUS,
-    WriterSectionOutput,
-    attach_plan_identity,
-    plan_writer_calls,
-    render_diagnostic_section,
-    writer_prompt_hash,
+from evals.panel_checks import aggregate_check_results
+from evals.history.production_draft import (
+    PACKAGE,
+    PROVIDERS,
+    build_request,
+    draft_production,
+    resolve_provider,
+    response_record,
 )
+from fastapi import HTTPException
+from history_draft import history_policy_hash
+from history_langfuse import flush_langfuse
+from history_schemas import HistoryDraftRequest
+from history_structure import structure_spec_hash
 from langfuse import observe
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.styles.numbers import FORMAT_PERCENTAGE_00
-from provider import BASTION_MODEL, DRAFT_TEMPERATURE, ModelProvider
+from provider import DRAFT_TEMPERATURE
 from schemas import Ledger
 from trace_labels import ENV_EVAL, current_trace_ids, git_sha, label_run
 
@@ -59,7 +70,6 @@ _CODING = _WEEK1 / "evals" / "coding"
 _N_RUNS = 20
 _FIXTURE_ID = "fixture_001"
 _STRUCTURE_SPEC_ID = "provisional_tj_v1"
-_QUOTE_RE = re.compile(r'"([^"]{2,})"')
 _INPUT_FILL = PatternFill("solid", fgColor="FFF2CC")
 _BAND_FILL = PatternFill("solid", fgColor="F7F7F7")
 _HEADER_FONT = Font(name="Arial", size=10, bold=True, color="1F3864")
@@ -70,9 +80,16 @@ def _sha_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _load_ledger() -> Ledger:
-    raw = json.loads(_LEDGER.read_text(encoding="utf-8"))
+def _load_ledger(path: Path = _LEDGER) -> Ledger:
+    raw = json.loads(path.read_text(encoding="utf-8"))
     return Ledger.model_validate(raw["ledger"] if "ledger" in raw else raw)
+
+
+def _rel(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(_WEEK1))
+    except ValueError:
+        return str(path)
 
 
 def _completed_indexes(path: Path) -> set[int]:
@@ -88,146 +105,98 @@ def _completed_indexes(path: Path) -> set[int]:
     return done
 
 
-def _strip_banner(text: str) -> str:
-    body = text
-    if body.startswith(DIAGNOSTIC_BANNER):
-        body = body[len(DIAGNOSTIC_BANNER) :].lstrip("\n")
-    return body.strip() + "\n"
-
-
 @observe(name="eval.history.writer_sweep.draft")
 def _draft_one(
-    provider: ModelProvider,
+    provider: Any,
     *,
-    model: str,
-    plan: Any,
-    requests: list[dict[str, Any]],
+    provider_name: str,
+    body: HistoryDraftRequest,
     eval_run_id: str,
     run_index: int,
+    ledger_path: Path,
     ledger_sha: str,
 ) -> dict[str, Any]:
     """Label the trace, then draft. Labeling wraps the whole span, not part of it."""
 
     with label_run(
         session_id=eval_run_id,
-        tags=["eval", "history", "positive_writer", "bastion", _FIXTURE_ID],
+        tags=["eval", "history", "production_draft", provider_name, _FIXTURE_ID],
         environment=ENV_EVAL,
         metadata={
-            "package": "positive_history_writer",
+            "package": PACKAGE,
             "fixture_id": _FIXTURE_ID,
             "run_index": run_index,
-            "model": model,
-            "provider": "bastion",
+            "model": body.model,
+            "provider": provider_name,
             "temperature": DRAFT_TEMPERATURE,
-            "writer_prompt_hash": writer_prompt_hash("Current Status & History"),
+            "policy_hash": history_policy_hash(),
             "structure_spec_id": _STRUCTURE_SPEC_ID,
             "structure_spec_hash": structure_spec_hash(_STRUCTURE_SPEC_ID),
             "ledger_sha": ledger_sha,
-            "confirm_synthetic": True,
+            "skip_entailment": body.skip_entailment,
+            "data_class": "synthetic",
         },
     ):
         return _draft_once(
             provider,
-            model=model,
-            plan=plan,
-            requests=requests,
+            provider_name=provider_name,
+            body=body,
             eval_run_id=eval_run_id,
             run_index=run_index,
+            ledger_path=ledger_path,
             ledger_sha=ledger_sha,
         )
 
 
 def _draft_once(
-    provider: ModelProvider,
+    provider: Any,
     *,
-    model: str,
-    plan: Any,
-    requests: list[dict[str, Any]],
+    provider_name: str,
+    body: HistoryDraftRequest,
     eval_run_id: str,
     run_index: int,
+    ledger_path: Path,
     ledger_sha: str,
 ) -> dict[str, Any]:
-    tokens_used = prompt_tokens = completion_tokens = 0
-    assembled_parts: list[str] = []
-    sections: list[dict[str, Any]] = []
-    all_blocks: list[dict[str, Any]] = []
-    start = time.perf_counter()
-    for req in requests:
-        result = provider.complete_structured(
-            model=model,
-            messages=req["messages"],
-            schema=WriterSectionOutput,
-            temperature=DRAFT_TEMPERATURE,
-        )
-        tokens_used += result.total_tokens
-        prompt_tokens += result.prompt_tokens
-        completion_tokens += result.completion_tokens
-        output = result.data
-        assert isinstance(output, WriterSectionOutput)
-        section = next(s for s in plan.sections if s.section_key == req["section_key"])
-        attached = attach_plan_identity(output, section, req["offered_evidence_ids"])
-        readable = render_diagnostic_section(req["display_label"], attached)
-        assembled_parts.append(readable)
-        sections.append(
-            {
-                "section_key": req["section_key"],
-                "display_label": req["display_label"],
-                "blocks": attached,
-                "prose": readable,
-            }
-        )
-        for block in attached:
-            all_blocks.append(
-                {
-                    "section_key": req["section_key"],
-                    "section_label": req["display_label"],
-                    "block_key": block["block_key"],
-                    "block_label": block["display_label"],
-                    "prose": block.get("prose") or "",
-                    "fact_ids": list(block.get("offered_evidence_ids") or []),
-                    "kind": block.get("kind"),
-                }
-            )
-    latency_ms = int((time.perf_counter() - start) * 1000)
-    assembled = "\n".join(assembled_parts).rstrip() + "\n"
-    prose = _strip_banner(assembled) if assembled.startswith(DIAGNOSTIC_BANNER) else assembled
-    # assembled_parts have no banner; keep them as the readable draft.
-    quotes = _QUOTE_RE.findall(prose)
-    trace_id, langfuse_url = current_trace_ids()
-    if not trace_id:
-        trace_id = uuid4().hex
-    return {
-        "trace_id": trace_id,
-        "langfuse_url": langfuse_url,
+    identity = {
         "eval_run_id": eval_run_id,
         "fixture_id": _FIXTURE_ID,
         "run_index": run_index,
-        "status": "ok",
-        "package": "positive_history_writer",
-        "provider": "bastion",
-        "model": model,
+        "provider": provider_name,
         "temperature": DRAFT_TEMPERATURE,
-        "writer_prompt_hash": writer_prompt_hash("Current Status & History"),
-        "structure_spec_id": _STRUCTURE_SPEC_ID,
-        "structure_spec_hash": structure_spec_hash(_STRUCTURE_SPEC_ID),
-        "ledger_path": str(_LEDGER.relative_to(_WEEK1)),
+        "ledger_path": _rel(ledger_path),
         "ledger_sha": ledger_sha,
-        "trace_alignment_status": TRACE_ALIGNMENT_STATUS,
-        "skip_entailment": True,
-        "section_populated": True,
-        "prose": prose,
-        "block_labels": " | ".join(b["block_label"] for b in all_blocks),
-        "blocks": all_blocks,
-        "sections": sections,
-        "unanchored_quotes": quotes,
-        "tokens_used": tokens_used,
-        "tokens_by_stage": {"draft": tokens_used, "entailment": 0},
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "cost_usd": None,
-        "latency_ms": latency_ms,
         "git_sha": git_sha(),
     }
+    start = time.perf_counter()
+    try:
+        response = draft_production(
+            provider,
+            body,
+            failure_prefix="History sweep draft failed validation after retry",
+        )
+    except HTTPException as exc:
+        # The endpoint would return this 502 to Molly; it is a run outcome, not
+        # a reason to abort the distribution.
+        trace_id, langfuse_url = current_trace_ids()
+        return {
+            **identity,
+            "trace_id": trace_id or uuid4().hex,
+            "langfuse_url": langfuse_url,
+            "status": "validation_failed",
+            "package": PACKAGE,
+            "model": body.model,
+            "skip_entailment": body.skip_entailment,
+            "error": str(exc.detail),
+            "latency_ms": int((time.perf_counter() - start) * 1000),
+            "blocks": [],
+            "sections": [],
+        }
+    record = response_record(response, skip_entailment=body.skip_entailment)
+    trace_id, langfuse_url = current_trace_ids()
+    record["trace_id"] = record.get("trace_id") or trace_id or uuid4().hex
+    record["langfuse_url"] = record.get("langfuse_url") or langfuse_url
+    return {**identity, "status": "ok", **record}
 
 
 def _style_input_cell(cell: Any, *, wrap: bool = True) -> None:
@@ -241,6 +210,48 @@ def _style_body_cell(cell: Any, *, band: bool, wrap: bool = True) -> None:
     if band:
         cell.fill = _BAND_FILL
     cell.alignment = Alignment(wrap_text=wrap, vertical="top")
+
+
+# Production evidence appended after the template's coding columns, so
+# backfill_scores' fixed column letters (Drafts I/J/K, Blocks H/I/J) still hold.
+_DRAFTS_EXTRA_HEADERS = {
+    "L": "status",
+    "M": "voice gate (fail / pass / n.a.)",
+    "N": "voice gate failures",
+    "O": "entailment (status · failures / statements)",
+}
+_BLOCKS_EXTRA_HEADERS = {
+    "K": "statements (quote → fact_ids)",
+    "L": "section voice gate failures",
+}
+
+
+def _format_gate_failures(checks: list[dict[str, Any]]) -> str:
+    return "\n".join(
+        f"{c.get('section_key') or '-'} / {c.get('id')}: {c.get('summary')}"
+        + (f" span={c.get('span')!r}" if c.get("span") else "")
+        for c in checks
+    )
+
+
+def _format_statements(statements: list[dict[str, Any]]) -> str:
+    return "\n".join(
+        f"\u201c{s.get('quote')}\u201d \u2192 {', '.join(s.get('fact_ids') or [])}"
+        for s in statements
+    )
+
+
+def _draft_prose(record: dict[str, Any]) -> str:
+    if record.get("status") != "ok":
+        return f"[{record.get('status')}] {record.get('error') or ''}".strip()
+    return record.get("prose") or ""
+
+
+def _write_extra_headers(sheet: Any, headers: dict[str, str]) -> None:
+    for col, title in headers.items():
+        cell = sheet[f"{col}1"]
+        cell.value = title
+        sheet.column_dimensions[col].width = 48
 
 
 def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
@@ -267,25 +278,46 @@ def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
             "D": record["fixture_id"],
             "E": record["run_index"],
             "F": record.get("block_labels") or "",
-            "G": record["prose"],
+            "G": _draft_prose(record),
             "H": len(record.get("unanchored_quotes") or []),
             "I": None,
             "J": None,
             "K": None,
         }
+        gate = record.get("voice_gate_summary") or {}
+        entail = record.get("entailment") or {}
+        values.update(
+            {
+                "L": record.get("status") or "",
+                "M": (
+                    f"{gate.get('fail', 0)} / {gate.get('pass', 0)} / "
+                    f"{gate.get('not_applicable', 0)}"
+                    if gate
+                    else ""
+                ),
+                "N": _format_gate_failures(record.get("voice_gate_failures") or []),
+                "O": (
+                    f"{entail.get('status')} \u00b7 "
+                    f"{len(entail.get('failures') or [])} / {entail.get('statements', 0)}"
+                    if entail
+                    else ""
+                ),
+            }
+        )
         for col, value in values.items():
             cell = drafts[f"{col}{r}"]
             cell.value = value
             if col in {"I", "J", "K"}:
                 _style_input_cell(cell)
             else:
-                _style_body_cell(cell, band=band, wrap=col in {"F", "G"})
+                _style_body_cell(cell, band=band, wrap=col in {"F", "G", "N"})
         drafts[f"A{r}"].font = _BODY_FONT
         url = record.get("langfuse_url")
         if url:
             drafts[f"C{r}"].hyperlink = url
             drafts[f"C{r}"].font = Font(name="Arial", size=10, color="0563C1", underline="single")
 
+    _write_extra_headers(drafts, _DRAFTS_EXTRA_HEADERS)
     for cell in drafts[1]:
         cell.font = _HEADER_FONT
         cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -297,6 +329,11 @@ def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
 
     n = 0
     for record in rows:
+        failures_by_section: dict[str, list[dict[str, Any]]] = {}
+        for check in record.get("voice_gate_failures") or []:
+            failures_by_section.setdefault(check.get("section_key") or "", []).append(
+                check
+            )
         for block in record.get("blocks") or []:
             n += 1
             r = n + 1
@@ -314,6 +351,10 @@ def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
                 "H": None,
                 "I": None,
                 "J": None,
+                "K": _format_statements(block.get("statements") or []),
+                "L": _format_gate_failures(
+                    failures_by_section.get(block.get("section_key") or "", [])
+                ),
             }
             for col, value in values.items():
                 cell = blocks[f"{col}{r}"]
@@ -321,7 +362,10 @@ def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
                 if col in {"H", "I", "J"}:
                     _style_input_cell(cell)
                 else:
-                    _style_body_cell(cell, band=band, wrap=col in {"E", "F"})
+                    _style_body_cell(
+                        cell, band=band, wrap=col in {"E", "F", "K", "L"}
+                    )
+    _write_extra_headers(blocks, _BLOCKS_EXTRA_HEADERS)
     for cell in blocks[1]:
         cell.font = _HEADER_FONT
         cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -334,9 +378,33 @@ def export_workbook(rows: list[dict[str, Any]], dest: Path) -> None:
     wb.save(dest)
 
 
-def main() -> int:
-    if not _LEDGER.is_file():
-        print(f"Missing Bastion ladder ledger: {_LEDGER}", file=sys.stderr)
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--provider",
+        choices=PROVIDERS,
+        default="bastion",
+        help="Drafting (and entailment) backend. Default: bastion.",
+    )
+    parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=_LEDGER,
+        help=(
+            "Frozen fixture_001 ledger to draft from (a run_full_ladder "
+            f"run-*/ledger.json). Default: {_LEDGER.relative_to(_WEEK1)}"
+        ),
+    )
+    parser.add_argument(
+        "--skip-entailment",
+        action="store_true",
+        help="Skip per-statement entailment (production runs it). Cuts cost.",
+    )
+    args = parser.parse_args(argv)
+
+    ledger_path: Path = args.ledger
+    if not ledger_path.is_file():
+        print(f"Missing ledger: {ledger_path}", file=sys.stderr)
         return 2
     if not _TEMPLATE.is_file():
         print(f"Missing coding template: {_TEMPLATE}", file=sys.stderr)
@@ -349,20 +417,27 @@ def main() -> int:
     jsonl_path = _TRACES / f"{eval_run_id}.jsonl"
     xlsx_path = _CODING / f"{eval_run_id}.xlsx"
 
-    ledger = _load_ledger()
-    ledger_sha = _sha_file(_LEDGER)
+    ledger = _load_ledger(ledger_path)
+    ledger_sha = _sha_file(ledger_path)
     conflicts, variance, *_ = detect_disagreements_from_ledger(ledger)
-    plan, requests = plan_writer_calls(ledger, conflicts=conflicts, variance=variance)
-    provider = ModelProvider(backend="bastion")
-    model = BASTION_MODEL
+    provider, model = resolve_provider(args.provider)
+    body = build_request(
+        ledger,
+        conflicts=conflicts,
+        variance=variance,
+        model=model,
+        structure_spec_id=_STRUCTURE_SPEC_ID,
+        skip_entailment=args.skip_entailment,
+        case_id=eval_run_id,
+    )
 
     print(
-        f"20-run positive History writer sweep  provider=bastion model={model} "
-        f"n={_N_RUNS} fixture={_FIXTURE_ID}"
+        f"20-run History sweep — production path (history_draft.py)  "
+        f"provider={args.provider} model={model} n={_N_RUNS} fixture={_FIXTURE_ID} "
+        f"entailment={'skipped' if args.skip_entailment else 'run'}"
     )
     print(f"eval_run_id={eval_run_id}")
-    print(f"ledger={_LEDGER.relative_to(_WEEK1)} sha={ledger_sha[:12]}")
-    print(f"writer_calls_per_run={len(requests)} total_writer_calls={len(requests) * _N_RUNS}")
+    print(f"ledger={_rel(ledger_path)} sha={ledger_sha[:12]}")
     print("Does not re-extract. Parent interim-accepted. Coding columns empty.")
     print()
 
@@ -384,30 +459,40 @@ def main() -> int:
                 print(f"  draft run {run_index}/{_N_RUNS} …", flush=True)
                 record = _draft_one(
                     provider,
-                    model=model,
-                    plan=plan,
-                    requests=requests,
+                    provider_name=args.provider,
+                    body=body,
                     eval_run_id=eval_run_id,
                     run_index=run_index,
+                    ledger_path=ledger_path,
                     ledger_sha=ledger_sha,
                 )
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                 fh.flush()
                 records.append(record)
-                print(
-                    f"    tokens={record['tokens_used']} latency_ms={record['latency_ms']} "
-                    f"trace={record['trace_id'][:12]}",
-                    flush=True,
-                )
+                if record["status"] == "ok":
+                    gate = record.get("voice_gate_summary") or {}
+                    print(
+                        f"    tokens={record['tokens_used']} latency_ms={record['latency_ms']} "
+                        f"voice_fail={gate.get('fail', 0)} "
+                        f"trace={record['trace_id'][:12]}",
+                        flush=True,
+                    )
+                else:
+                    print(f"    {record['status']}: {record.get('error')}", flush=True)
     finally:
         flush_langfuse()
 
     records.sort(key=lambda r: int(r["run_index"]))
     export_workbook(records, xlsx_path)
+    ok = [r for r in records if r.get("status") == "ok"]
     print()
     print(f"jsonl={jsonl_path}")
     print(f"coding workbook={xlsx_path}")
-    print(f"rows={len(records)}")
+    print(f"rows={len(records)} ok={len(ok)} failed={len(records) - len(ok)}")
+    if ok:
+        print("Deterministic checks (production path):")
+        for check in aggregate_check_results(ok):
+            print(f"  {check.name}: {check.detail}")
     print("HARD STOP — open-coding workbook is the review file; input columns empty.")
     return 0
 
