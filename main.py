@@ -52,6 +52,7 @@ from validators import (
 from profile import (
     backend_for_profile,
     env_file_for_profile,
+    active_model_label,
     posture,
     set_active_backend,
 )
@@ -322,7 +323,7 @@ def ingest(body: IngestRequest) -> IngestResponse:
 
     def _run() -> IngestResponse:
         assert_request_permitted(body)
-        model = body.model or "gpt-4o-mini"
+        model = active_model_label(body.model or "gpt-4o-mini")
 
         def _attempt(_attempt_i: int) -> IngestResponse:
             start = time.perf_counter()
@@ -367,7 +368,7 @@ def extract(body: ExtractRequest) -> ExtractResponse:
 
     def _run() -> ExtractResponse:
         assert_request_permitted(body)
-        model = body.model or DEFAULT_MODEL
+        model = active_model_label(body.model or DEFAULT_MODEL)
 
         def _attempt(_attempt_i: int) -> ExtractResponse:
             start = time.perf_counter()
@@ -392,7 +393,11 @@ def extract(body: ExtractRequest) -> ExtractResponse:
 
             entailment_failures = []
             if not body.skip_entailment:
-                entailment_model = body.entailment_model or "gpt-4o-mini"
+                # Bastion serves every call regardless of the requested model,
+                # so the label (and cost) follow the backend, not the request.
+                entailment_model = active_model_label(
+                    body.entailment_model or "gpt-4o-mini"
+                )
                 new_source_ids = {s.id for s in body.sources}
                 entailment_failures, e_total, e_prompt, e_completion = (
                     validate_ledger_entailment(
