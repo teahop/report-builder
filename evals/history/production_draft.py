@@ -53,8 +53,12 @@ def build_request(
     structure_spec_id: str = "provisional_tj_v1",
     skip_entailment: bool = False,
     case_id: str | None = None,
+    data_class: str = "synthetic",
 ) -> HistoryDraftRequest:
-    """Request for an anonymized fixture. Entailment runs on the drafting backend.
+    """Request for an anonymized fixture (default) or, with
+    ``data_class="restricted"``, a real case — which the data gate in
+    ``draft_production`` then admits only on production + Bastion.
+    Entailment runs on the drafting backend.
 
     ``entailment_model`` is pinned to ``model``: the request default is
     ``gpt-4o-mini``, which on a Bastion run would mislabel the entailment calls and
@@ -62,8 +66,8 @@ def build_request(
     """
 
     return HistoryDraftRequest(
-        data_class="synthetic",
-        confirm_synthetic=True,
+        data_class=data_class,
+        confirm_synthetic=True if data_class == "synthetic" else None,
         case_id=case_id,
         ledger=ledger,
         conflicts=conflicts,
