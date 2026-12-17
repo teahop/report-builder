@@ -5,3 +5,7 @@ python-dotenv
 streamlit
 
 langfuse>=4.0.0,<5.0.0
+
+# Real-case intake: local text extraction (SPEC-real-case-intake §4)
+python-docx>=1.1,<2
+pdfminer.six>=20240706

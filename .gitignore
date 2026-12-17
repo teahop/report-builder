@@ -24,3 +24,6 @@ env/
 *.sqlite3
 local_store/
 .cache/
+
+# Package builds (packaging/build_package.py)
+dist/

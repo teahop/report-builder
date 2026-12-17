@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,20 +28,38 @@ from schemas import (
 _DIR = Path(__file__).resolve().parent
 STORE_PATH = _DIR / "voice_store.json"
 # report-builder/ sits at the workspace root. The ruling ledger stays outside
-# this repo; the compiled store is what ships. Fall back through the old
-# week-1 nesting so a nested checkout still compiles.
-_DECISIONS_CANDIDATES = (
-    _DIR.parent / "docs" / "project-management" / "DECISIONS.md",
-    _DIR.parents[2] / "docs" / "project-management" / "DECISIONS.md",
-)
-DECISIONS_PATH = next(
-    (path for path in _DECISIONS_CANDIDATES if path.is_file()),
-    _DECISIONS_CANDIDATES[0],
-)
+# this repo; the compiled store is what ships. Search every ancestor so a nested
+# checkout or a worktree still compiles. A deployed copy (e.g. the clinician's
+# machine) has no ledger at all: drafting and the gates read voice_store.json
+# only, and compiling is the one thing that needs DECISIONS.md.
+DECISIONS_ENV = "REPORT_BUILDER_DECISIONS_PATH"
+_DECISIONS_RELATIVE = Path("docs") / "project-management" / "DECISIONS.md"
+_DECISIONS_CANDIDATES = tuple(parent / _DECISIONS_RELATIVE for parent in _DIR.parents)
+
+
+def _resolve_decisions_path() -> Path:
+    override = os.getenv(DECISIONS_ENV)
+    if override:
+        return Path(override)
+    return next(
+        (path for path in _DECISIONS_CANDIDATES if path.is_file()),
+        _DECISIONS_CANDIDATES[0],
+    )
+
+
+DECISIONS_PATH = _resolve_decisions_path()
 
 LEDGER_LOCAL_BY_DESIGN = (
     "The ruling ledger stays local by design; the compiled store is what ships."
 )
+
+
+class DecisionsLedgerMissing(FileNotFoundError):
+    """Compiling the store needs DECISIONS.md, which a deployed copy does not have."""
+
+
+def decisions_available(path: Path | None = None) -> bool:
+    return (path if path is not None else DECISIONS_PATH).is_file()
 
 GateResult = Literal["pass", "fail", "not_applicable"]
 Enforcement = Literal["deterministic", "judge"]
@@ -215,6 +235,12 @@ def _canonical_json(payload: dict[str, Any]) -> str:
 def compiled_store_payload() -> dict[str, Any]:
     """Derive the store from DECISIONS.md citations. Never a hand-edited mapping."""
 
+    if not decisions_available():
+        raise DecisionsLedgerMissing(
+            f"Cannot compile the voice store: no DECISIONS.md at {DECISIONS_PATH}. "
+            + LEDGER_LOCAL_BY_DESIGN
+            + " Drafting uses the shipped voice_store.json and does not need it."
+        )
     decisions = DECISIONS_PATH.read_text(encoding="utf-8")
     records: list[dict[str, Any]] = []
     missing: list[str] = []
@@ -674,7 +700,11 @@ def collect_prompt_texts() -> dict[str, str]:
 
 
 if __name__ == "__main__":
-    path = write_voice_store()
+    try:
+        path = write_voice_store()
+    except DecisionsLedgerMissing as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
     sha = voice_store_sha()
     print("phase=write")
     print(f"wrote {path}")
